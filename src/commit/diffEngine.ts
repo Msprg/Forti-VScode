@@ -5,11 +5,11 @@ import {
   Setting,
   findBlock,
   newBlock,
-  newEntry,
   pathKey,
   quoteIfNeeded,
 } from '../parser';
 import { quoteEditName } from '../parser/serializer';
+import { isEncryptedValue, isSecretKey } from '../util/redact';
 
 /**
  * A set of CLI commands scoped to a single top-level `config <path> ... end`
@@ -179,9 +179,17 @@ function indent(line: string, n: number): string {
 /**
  * Structural comparison of two blocks for read-back verification. Returns a list
  * of human-readable mismatches (or [] if `expected` fully matches `actual` in all
- * settings/entries/nested configs). Ignored fields: insertion order (allowed to
- * differ), setting keys that exist in `actual` but not `expected` (device may add
- * defaults we did not set).
+ * settings/entries/nested configs).
+ *
+ * Deliberately not compared:
+ *   - insertion order;
+ *   - setting keys that exist in `actual` but not `expected` (the device may
+ *     show values we did not set);
+ *   - the value of secrets: the device stores them encrypted (`ENC ...`), so the
+ *     text read back never equals the text that was typed. Only their presence
+ *     is checked.
+ *
+ * A staged `unset <key>` is satisfied when the key is absent on the device.
  */
 export function compareForVerify(
   path: string[],
@@ -192,18 +200,8 @@ export function compareForVerify(
   if (!actual) return [`${where}: block missing on device after apply`];
   const mismatches: string[] = [];
 
-  for (const [k, exp] of expected.settings) {
-    const act = actual.settings.get(k);
-    if (!act) {
-      mismatches.push(`${where}: set ${k} was not persisted`);
-      continue;
-    }
-    if (!sameSetting(exp, act)) {
-      mismatches.push(
-        `${where}: set ${k} = [${exp.values.join(' ')}] expected, but device has [${act.values.join(' ')}]`,
-      );
-    }
-  }
+  mismatches.push(...compareSettings(where, expected.settings, actual.settings));
+  mismatches.push(...compareChildren(path, where, expected.children, actual.children));
 
   for (const [name, expEntry] of expected.entries) {
     const actEntry = actual.entries.get(name);
@@ -224,28 +222,66 @@ export function compareForVerify(
 
 function compareEntry(path: string[], exp: ConfigEntry, act: ConfigEntry): string[] {
   const where = path.join('/');
+  return [
+    ...compareSettings(where, exp.settings, act.settings),
+    ...compareChildren(path, where, exp.children, act.children),
+  ];
+}
+
+function compareSettings(
+  where: string,
+  expected: Map<string, Setting>,
+  actual: Map<string, Setting>,
+): string[] {
   const out: string[] = [];
-  for (const [k, expSetting] of exp.settings) {
-    const actSetting = act.settings.get(k);
-    if (!actSetting) {
+  for (const [k, exp] of expected) {
+    const act = actual.get(k);
+    const secret =
+      isSecretKey(k) || isEncryptedValue(exp.values) || (act ? isEncryptedValue(act.values) : false);
+    if (exp.unset) {
+      // `unset` restores the default, and `show` only lists non-default values.
+      if (act && !act.unset) {
+        const still = secret ? '' : ` [${act.values.join(' ')}]`;
+        out.push(`${where}: unset ${k} did not take effect, device still has a value${still}`);
+      }
+      continue;
+    }
+    if (!act) {
       out.push(`${where}: set ${k} was not persisted`);
       continue;
     }
-    if (!sameSetting(expSetting, actSetting)) {
+    if (secret) continue;
+    if (!sameSetting(exp, act)) {
       out.push(
-        `${where}: set ${k} = [${expSetting.values.join(' ')}] expected, device has [${actSetting.values.join(' ')}]`,
+        `${where}: set ${k} = [${exp.values.join(' ')}] expected, but device has [${act.values.join(' ')}]`,
       );
     }
   }
-  const expChildren = new Map(exp.children.map((c) => [pathKey(c.path), c]));
-  const actChildren = new Map(act.children.map((c) => [pathKey(c.path), c]));
-  for (const [k, expChild] of expChildren) {
+  return out;
+}
+
+function compareChildren(
+  path: string[],
+  where: string,
+  expected: ConfigBlock[],
+  actual: ConfigBlock[],
+): string[] {
+  const out: string[] = [];
+  const actChildren = new Map(actual.map((c) => [pathKey(c.path), c]));
+  for (const expChild of expected) {
+    const k = pathKey(expChild.path);
     const actChild = actChildren.get(k);
     if (!actChild) {
-      out.push(`${where}: nested config ${k} was not persisted`);
+      // An empty nested config is simply not listed by `show`.
+      if (!isEmptyBlock(expChild)) out.push(`${where}: nested config ${k} was not persisted`);
       continue;
     }
     out.push(...compareForVerify([...path, ...expChild.path], expChild, actChild));
   }
   return out;
+}
+
+function isEmptyBlock(block: ConfigBlock): boolean {
+  const onlyUnsets = Array.from(block.settings.values()).every((s) => s.unset);
+  return onlyUnsets && block.entries.size === 0 && block.children.every(isEmptyBlock);
 }

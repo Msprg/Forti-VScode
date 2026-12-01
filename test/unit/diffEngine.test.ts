@@ -182,4 +182,93 @@ end
       true,
     );
   });
+
+  function verify(expectedText: string, actualText: string, path: string[]): string[] {
+    return compareForVerify(
+      path,
+      findBlock(parse(expectedText), path)!,
+      findBlock(parse(actualText), path),
+    );
+  }
+
+  it('compareForVerify accepts an applied unset', () => {
+    const expected = `config firewall policy
+    edit 1
+        set name "a"
+        unset comments
+    next
+end
+`;
+    const applied = `config firewall policy
+    edit 1
+        set name "a"
+    next
+end
+`;
+    const ignored = `config firewall policy
+    edit 1
+        set name "a"
+        set comments "still here"
+    next
+end
+`;
+    assert.deepStrictEqual(verify(expected, applied, ['firewall', 'policy']), []);
+    const mismatches = verify(expected, ignored, ['firewall', 'policy']);
+    assert.strictEqual(mismatches.length, 1);
+    assert.ok(mismatches[0].includes('unset comments did not take effect'));
+  });
+
+  it('compareForVerify does not compare secret values, and never prints them', () => {
+    const expected = `config system admin
+    edit "ops"
+        set password hunter2
+        set accprofile "super_admin"
+    next
+end
+`;
+    const actual = `config system admin
+    edit "ops"
+        set password ENC SH2abcdef
+        set accprofile "super_admin"
+    next
+end
+`;
+    assert.deepStrictEqual(verify(expected, actual, ['system', 'admin']), []);
+
+    const missing = `config system admin
+    edit "ops"
+        set accprofile "super_admin"
+    next
+end
+`;
+    const mismatches = verify(expected, missing, ['system', 'admin']);
+    assert.strictEqual(mismatches.length, 1);
+    assert.ok(mismatches[0].includes('set password was not persisted'));
+    assert.ok(!mismatches.join('\n').includes('hunter2'));
+  });
+
+  it('compareForVerify checks nested config blocks of a block', () => {
+    const expected = `config system settings
+    set opmode nat
+    config gui-default-policy-columns
+        edit "name"
+        next
+        edit "srcintf"
+        next
+    end
+end
+`;
+    const actual = `config system settings
+    set opmode nat
+    config gui-default-policy-columns
+        edit "name"
+        next
+    end
+end
+`;
+    assert.deepStrictEqual(verify(expected, expected, ['system', 'settings']), []);
+    const mismatches = verify(expected, actual, ['system', 'settings']);
+    assert.strictEqual(mismatches.length, 1);
+    assert.ok(mismatches[0].includes('edit srcintf was not persisted'));
+  });
 });
