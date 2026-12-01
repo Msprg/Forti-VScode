@@ -1,5 +1,7 @@
+import { createHash } from 'crypto';
 import { Client, ClientChannel, ConnectConfig } from 'ssh2';
 import { Logger } from '../util/logger';
+import { redactCommand, redactText } from '../util/redact';
 
 export interface SshAuth {
   username: string;
@@ -12,17 +14,27 @@ export interface SshClientOptions {
   host: string;
   port?: number;
   auth: SshAuth;
-  /** Pinned SHA256 fingerprint (base64, without any colon formatting) for host key verification. */
+  /**
+   * Pinned SHA256 fingerprint (base64, with or without the `SHA256:` prefix) for
+   * host key verification. When absent the connection is refused with a
+   * `HostKeyError` of reason `unknown` carrying the presented fingerprint, so
+   * the caller can ask the user and pin it.
+   */
   hostKeyFingerprint?: string;
-  /** Regex used to detect the appliance prompt. Defaults to `<hostname>[ (vdom)] #` at end of buffer. */
+  /** Regex used to detect the appliance prompt. Defaults to `<hostname>[ (vdom)] #` as the whole last line. */
   promptRegex?: RegExp;
   /** Command timeout in milliseconds. */
   commandTimeoutMs?: number;
   logger?: Logger;
 }
 
-const DEFAULT_PROMPT =
-  /\r?\n?([A-Za-z0-9_.\-]+)(?:\s*\([^)]*\))?\s*[#$]\s*$/;
+const DEFAULT_PROMPT = /^\s*([A-Za-z0-9_.\-]+)(?:\s*\([^)]*\))?\s*[#$]\s*$/;
+
+/** How often the output buffer is polled for the prompt. */
+const POLL_MS = 10;
+
+/** Ctrl-V: makes the FortiOS line editor take the next character literally. */
+const LITERAL_NEXT = '\x16';
 
 const ERROR_PATTERNS: RegExp[] = [
   /Command fail\.\s+Return code\s+-?\d+/i,
@@ -35,19 +47,54 @@ const ERROR_PATTERNS: RegExp[] = [
   /Permission denied/i,
 ];
 
+/**
+ * A command the device rejected. `command` and `output` are stored with secret
+ * values redacted because this error is logged and shown to the user.
+ */
 export class CommandError extends Error {
-  constructor(
-    public readonly command: string,
-    public readonly output: string,
-    public readonly matched: string,
-  ) {
-    super(`FortiGate command failed: ${command}\n  matched: ${matched}\n  output:\n${output}`);
+  public readonly command: string;
+  public readonly output: string;
+
+  constructor(command: string, output: string, public readonly matched: string) {
+    const safeCommand = redactCommand(command);
+    const safeOutput = redactText(output);
+    super(
+      `FortiGate command failed: ${safeCommand}\n  matched: ${matched}\n  output:\n${safeOutput}`,
+    );
+    this.command = safeCommand;
+    this.output = safeOutput;
   }
 }
 
 export class SshTimeoutError extends Error {
-  constructor(public readonly command: string, public readonly ms: number) {
-    super(`Timed out after ${ms}ms waiting for FortiGate prompt after: ${command}`);
+  public readonly command: string;
+
+  constructor(command: string, public readonly ms: number) {
+    const safeCommand = redactCommand(command);
+    super(`Timed out after ${ms}ms waiting for FortiGate prompt after: ${safeCommand}`);
+    this.command = safeCommand;
+  }
+}
+
+/**
+ * The server's host key could not be trusted: either no fingerprint is pinned
+ * yet (`unknown`) or the presented key differs from the pinned one (`mismatch`).
+ * `fingerprint` is the SHA256 fingerprint the server presented, in OpenSSH
+ * `SHA256:<base64>` form.
+ */
+export class HostKeyError extends Error {
+  constructor(
+    public readonly reason: 'unknown' | 'mismatch',
+    public readonly fingerprint: string,
+    public readonly expected?: string,
+  ) {
+    super(
+      reason === 'unknown'
+        ? `Host key is not trusted yet (fingerprint ${fingerprint}).`
+        : `Host key mismatch: the device presented ${fingerprint} but ${expected} is pinned. ` +
+            'The device may have been replaced or re-keyed, or the connection is being intercepted. ' +
+            'If the change is expected, remove the pinned hostKeyFingerprint from the profile and connect again.',
+    );
   }
 }
 
@@ -115,72 +162,90 @@ export class SshClient {
       if (auth.passphrase) cfg.passphrase = auth.passphrase;
     }
 
-    if (this.options.hostKeyFingerprint) {
-      const expected = normaliseFingerprint(this.options.hostKeyFingerprint);
-      // ssh2's runtime passes a Buffer here; @types/ssh2 narrows to string which
-      // is not quite right, so we accept both and SHA256 whatever we get.
-      const verify = (key: Buffer | string): boolean => {
-        const keyBuffer = typeof key === 'string' ? Buffer.from(key) : key;
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const { createHash } = require('crypto') as typeof import('crypto');
-        const fp = createHash('sha256').update(keyBuffer).digest('base64').replace(/=+$/, '');
-        const match = fp === expected;
-        if (!match) this.logger?.warn('Host key fingerprint mismatch', { expected, actual: fp });
-        return match;
-      };
-      (cfg as { hostVerifier?: (key: unknown) => boolean }).hostVerifier = verify as (
-        key: unknown,
-      ) => boolean;
-    }
+    // The host key is always verified. Without a pinned fingerprint the
+    // connection is refused and the presented fingerprint is reported through a
+    // HostKeyError, so credentials are never sent to an unverified host.
+    let hostKeyError: HostKeyError | undefined;
+    const pinned = this.options.hostKeyFingerprint
+      ? normaliseFingerprint(this.options.hostKeyFingerprint)
+      : undefined;
+    // ssh2's runtime passes a Buffer here; @types/ssh2 narrows to string which
+    // is not quite right, so we accept both and SHA256 whatever we get.
+    const verify = (key: Buffer | string): boolean => {
+      const keyBuffer = typeof key === 'string' ? Buffer.from(key) : key;
+      const actual = createHash('sha256').update(keyBuffer).digest('base64').replace(/=+$/, '');
+      if (pinned === undefined) {
+        hostKeyError = new HostKeyError('unknown', `SHA256:${actual}`);
+        return false;
+      }
+      if (actual !== pinned) {
+        this.logger?.warn('Host key fingerprint mismatch', { expected: pinned, actual });
+        hostKeyError = new HostKeyError('mismatch', `SHA256:${actual}`, `SHA256:${pinned}`);
+        return false;
+      }
+      return true;
+    };
+    (cfg as { hostVerifier?: (key: unknown) => boolean }).hostVerifier = verify as (
+      key: unknown,
+    ) => boolean;
 
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const done = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        if (err) reject(err);
-        else resolve();
-      };
-      client.on('ready', () => {
-        client.shell({ term: 'xterm' }, (err, ch) => {
-          if (err) return done(err);
-          this.channel = ch;
-          ch.on('data', (chunk: Buffer) => {
-            this.buffer += chunk.toString('utf8');
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          if (err) reject(err);
+          else resolve();
+        };
+        client.on('ready', () => {
+          client.shell({ term: 'xterm' }, (err, ch) => {
+            if (err) return done(err);
+            this.channel = ch;
+            ch.on('data', (chunk: Buffer) => {
+              this.buffer += chunk.toString('utf8');
+            });
+            ch.stderr.on('data', (chunk: Buffer) => {
+              this.buffer += chunk.toString('utf8');
+            });
+            ch.on('close', () => this.handleClose());
+            done();
           });
-          ch.stderr.on('data', (chunk: Buffer) => {
-            this.buffer += chunk.toString('utf8');
-          });
-          ch.on('close', () => this.handleClose());
-          done();
         });
+        client.on('error', (err) => done(err));
+        client.on('end', () => this.handleClose());
+        client.on('close', () => {
+          done(new Error('SSH connection closed before the shell was ready'));
+          this.handleClose();
+        });
+        client.connect(cfg);
       });
-      client.on('error', (err) => done(err));
-      client.on('end', () => this.handleClose());
-      client.on('close', () => this.handleClose());
-      client.connect(cfg);
-    });
 
-    // Wait for the initial prompt before returning. If we see a banner first, keep waiting.
-    await this.waitForPrompt('<initial banner>');
+      // Wait for the initial prompt before returning. If we see a banner first, keep waiting.
+      await this.waitForPrompt('<initial banner>');
+    } catch (err) {
+      // Never leave a half-open connection behind (e.g. the handshake worked
+      // but the shell or the first prompt never arrived).
+      await this.disconnect();
+      throw hostKeyError ?? err;
+    }
     this.buffer = '';
     this.connected = true;
   }
 
   /**
-   * Send `command` and wait until the prompt reappears. Returns the command output
-   * with the echoed command line and trailing prompt stripped. Throws on matched
-   * error patterns.
+   * Send a read-only `command` (`show`, `get`, ...) and wait until the prompt
+   * reappears. Returns the command output with the echoed command line and
+   * trailing prompt stripped.
+   *
+   * Error phrases are only looked for ahead of the first config line: the body
+   * of a `show` is device data (comments, replacement messages, ...) and may
+   * legitimately contain text such as "Permission denied".
    */
   runCommand(command: string): Promise<string> {
     return this.enqueue(async () => {
-      this.assertChannel();
-      this.buffer = '';
-      this.channel!.write(command + '\n');
-      await this.waitForPrompt(command);
-      const output = extractCommandOutput(this.buffer, command, this.promptRegex);
-      this.buffer = '';
-      const err = findError(output);
+      const output = await this.exchange(command);
+      const err = findError(leadingNonConfigText(output));
       if (err) throw new CommandError(command, output, err);
       return output;
     });
@@ -189,23 +254,37 @@ export class SshClient {
   /**
    * Run each command in order, stopping at the first error. Returns concatenated output.
    * Caller is responsible for wrapping transactional sequences in `config`/`end`.
+   *
+   * On failure the shell is left wherever the failing line was typed, possibly
+   * inside an open `config`/`edit` context. The caller must then call
+   * `abortConfig()` and/or drop the connection before sending anything else.
    */
   runScript(lines: string[]): Promise<string> {
     return this.enqueue(async () => {
       let combined = '';
       for (const line of lines) {
         if (line.trim() === '') continue;
-        this.assertChannel();
-        this.buffer = '';
-        this.channel!.write(line + '\n');
-        await this.waitForPrompt(line);
-        const out = extractCommandOutput(this.buffer, line, this.promptRegex);
-        this.buffer = '';
+        const out = await this.exchange(line);
         const err = findError(out);
         if (err) throw new CommandError(line, out, err);
         combined += out;
       }
       return combined;
+    });
+  }
+
+  /**
+   * Best-effort: leave the current `config`/`edit` shell without saving it.
+   * Never throws; at top level it only produces a harmless CLI error.
+   */
+  abortConfig(): Promise<void> {
+    return this.enqueue(async () => {
+      if (!this.channel) return;
+      try {
+        await this.exchange('abort');
+      } catch (err) {
+        this.logger?.warn('Could not abort the open config shell', err);
+      }
     });
   }
 
@@ -245,19 +324,44 @@ export class SshClient {
     }
   }
 
+  /** Type one line into the shell, wait for the prompt and return the output. */
+  private async exchange(line: string): Promise<string> {
+    this.assertChannel();
+    this.buffer = '';
+    this.channel!.write(encodeForCli(line) + '\n');
+    await this.waitForPrompt(line);
+    const output = extractCommandOutput(this.buffer, line);
+    this.buffer = '';
+    return output;
+  }
+
+  /**
+   * Wait until the output buffer ends in the device prompt.
+   *
+   * The prompt must be the whole last line of the buffer (see `endsWithPrompt`)
+   * and the buffer must then stay unchanged for one more poll. Together these
+   * keep a chunk boundary inside a large `show` (for example right after a
+   * value ending in `#` or `$`) from being mistaken for the end of the output.
+   */
   private async waitForPrompt(description: string): Promise<void> {
     const deadline = Date.now() + this.commandTimeoutMs;
+    let promptSeenAt = -1;
     while (true) {
-      if (this.promptRegex.test(this.buffer)) {
-        return;
+      if (endsWithPrompt(this.buffer, this.promptRegex)) {
+        if (promptSeenAt === this.buffer.length) return;
+        promptSeenAt = this.buffer.length;
+      } else {
+        promptSeenAt = -1;
       }
       if (!this.channel) {
-        throw new Error(`SSH channel closed while waiting for prompt after: ${description}`);
+        throw new Error(
+          `SSH channel closed while waiting for prompt after: ${redactCommand(description)}`,
+        );
       }
       if (Date.now() > deadline) {
         throw new SshTimeoutError(description, this.commandTimeoutMs);
       }
-      await sleep(25);
+      await sleep(POLL_MS);
     }
   }
 
@@ -274,29 +378,64 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Given the full buffer slice captured between sending `command` and matching the
- * prompt, strip: the echoed command line, trailing prompt line, and any leading
- * carriage-returns. Returns the "body" output that follows the echo.
+ * True if the last line of `buffer` is a device prompt and nothing but the
+ * prompt. The device prints its prompt without a trailing newline, so a prompt
+ * look-alike in the middle of the output, or one preceded by other text on the
+ * same line (`set comment "see ticket #`), does not count.
  */
-export function extractCommandOutput(
-  slice: string,
-  command: string,
-  promptRegex: RegExp,
-): string {
-  // Strip the echoed command line if present. Match either exact command or
-  // first `command` occurrence at the start (the device may add its own CR).
-  let body = slice.replace(/^\r/, '');
-  const echoIdx = body.indexOf(command);
+export function endsWithPrompt(buffer: string, promptRegex: RegExp): boolean {
+  const lastLine = buffer.slice(buffer.lastIndexOf('\n') + 1);
+  if (lastLine.trim() === '') return false;
+  const m = promptRegex.exec(lastLine);
+  return m !== null && lastLine.slice(0, m.index).trim() === '';
+}
+
+/**
+ * Escape a CLI line for typing into the interactive FortiOS shell. A bare `?`
+ * triggers context help there instead of being inserted, so it is prefixed
+ * with Ctrl-V ("take the next character literally").
+ */
+export function encodeForCli(line: string): string {
+  return line.replace(/\?/g, `${LITERAL_NEXT}?`);
+}
+
+/**
+ * Given the full buffer slice captured between sending `command` and matching the
+ * prompt, strip: the echoed command, the trailing prompt line, and carriage
+ * returns. Returns the "body" output that follows the echo.
+ */
+export function extractCommandOutput(slice: string, command: string): string {
+  let body = slice.replace(/\r/g, '');
+  const cmd = command.replace(/\r/g, '');
+  const echoIdx = body.indexOf(cmd);
   if (echoIdx === 0 || echoIdx === 1) {
-    const nl = body.indexOf('\n', echoIdx);
-    if (nl >= 0) body = body.slice(nl + 1);
+    // Exact echo (the device may put one stray character in front of it).
+    const nl = body.indexOf('\n', echoIdx + cmd.length);
+    body = nl >= 0 ? body.slice(nl + 1) : '';
+  } else if (!cmd.includes('\n')) {
+    // The echo was altered in transit (e.g. control characters around a `?`).
+    // Still drop it, so that a value we typed is never mistaken for an error
+    // message from the device.
+    const firstToken = /^\S+/.exec(cmd.trim())?.[0];
+    const nl = body.indexOf('\n');
+    if (firstToken && nl >= 0 && body.slice(0, nl).trim().startsWith(firstToken)) {
+      body = body.slice(nl + 1);
+    }
   }
-  // Remove trailing prompt.
-  const m = promptRegex.exec(body);
-  if (m && typeof m.index === 'number') {
-    body = body.slice(0, m.index);
-  }
-  return body.replace(/\r/g, '');
+  // The last line is the prompt that ended the wait.
+  const lastNl = body.lastIndexOf('\n');
+  return lastNl >= 0 ? body.slice(0, lastNl + 1) : '';
+}
+
+/**
+ * The part of a read command's output that precedes the first config line
+ * (`config ...`, or a `#config-version`-style header). A failed `show` or `get`
+ * prints its error there; everything after is device data.
+ */
+export function leadingNonConfigText(output: string): string {
+  const lines = output.split('\n');
+  const end = lines.findIndex((l) => /^\s*(config\s|#)/.test(l));
+  return (end >= 0 ? lines.slice(0, end) : lines).join('\n');
 }
 
 function findError(output: string): string | undefined {
@@ -308,5 +447,5 @@ function findError(output: string): string | undefined {
 }
 
 function normaliseFingerprint(fp: string): string {
-  return fp.replace(/^SHA256:/i, '').replace(/=+$/, '').replace(/:/g, '');
+  return fp.trim().replace(/^SHA256:/i, '').replace(/=+$/, '');
 }
