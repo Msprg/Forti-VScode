@@ -76,9 +76,10 @@ export class FortigateFs implements vscode.FileSystemProvider, vscode.Disposable
 
   /**
    * Announce a change for every open `fortigate://` document. VS Code reloads
-   * the ones without unsaved edits; for a dirty one the newer `mtime` makes the
-   * next save raise its "content is newer" conflict prompt instead of silently
-   * overwriting. Coalesced, since a group save stages many blocks in a row.
+   * the ones without unsaved edits. A dirty one keeps its edits; the newer
+   * `mtime` lets VS Code's save-conflict check notice that the content behind
+   * it changed (that check also requires the size to differ). Coalesced, since
+   * a group save stages many blocks in a row.
    */
   private refreshOpenDocuments(): void {
     this.mtime = Math.max(Date.now(), this.mtime + 1);
