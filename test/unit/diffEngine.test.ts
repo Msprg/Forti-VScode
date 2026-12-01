@@ -1,7 +1,6 @@
 import * as assert from 'assert';
-import { parse } from '../../src/parser';
+import { findBlock, parse } from '../../src/parser';
 import { build, compareForVerify } from '../../src/commit/diffEngine';
-import { findBlockInDoc } from '../../src/fs/uri';
 
 function diff(pristineText: string, stagedText: string): string[] {
   const p = parse(pristineText);
@@ -30,7 +29,7 @@ end
 `;
     assert.deepStrictEqual(diff(p, s), [
       'config system global',
-      '    set hostname "fgt-new"',
+      '    set hostname fgt-new',
       'end',
     ]);
   });
@@ -72,7 +71,7 @@ end
     assert.deepStrictEqual(diff(p, s), [
       'config firewall policy',
       '    edit 2',
-      '        set name "b"',
+      '        set name b',
       '        set action accept',
       '    next',
       'end',
@@ -146,8 +145,8 @@ end
     next
 end
 `);
-    const expBlock = findBlockInDoc(expected, ['firewall', 'policy'])!;
-    const actBlock = findBlockInDoc(actual, ['firewall', 'policy'])!;
+    const expBlock = findBlock(expected, ['firewall', 'policy'])!;
+    const actBlock = findBlock(actual, ['firewall', 'policy'])!;
     // Extra setting in actual is okay (could be a device default). Extra entry would not be.
     const mismatches = compareForVerify(['firewall', 'policy'], expBlock, actBlock);
     assert.deepStrictEqual(mismatches, []);
@@ -171,8 +170,8 @@ end
 `);
     const mismatches = compareForVerify(
       ['firewall', 'policy'],
-      findBlockInDoc(expected, ['firewall', 'policy'])!,
-      findBlockInDoc(actual, ['firewall', 'policy'])!,
+      findBlock(expected, ['firewall', 'policy'])!,
+      findBlock(actual, ['firewall', 'policy'])!,
     );
     assert.strictEqual(
       mismatches.some((m) => m.includes('edit 99')),
