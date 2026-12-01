@@ -25,6 +25,10 @@ export class ParseError extends Error {
  *   - `set <key> <value tokens...>`
  *   - `unset <key>`
  * Blank lines and `#`-prefixed comment/header lines are ignored.
+ *
+ * Every `config` must be closed by `end` and every `edit` by `next`. An
+ * unbalanced buffer throws a `ParseError` instead of silently nesting the
+ * sections that follow inside the unclosed one.
  */
 export function parse(text: string): Document {
   const lines = splitLogicalLines(text);
@@ -32,8 +36,12 @@ export function parse(text: string): Document {
 
   // Stack of scopes. Each scope is either a ConfigBlock or a ConfigEntry.
   type Scope =
-    | { kind: 'block'; node: ConfigBlock }
-    | { kind: 'entry'; node: ConfigEntry; parentBlock: ConfigBlock };
+    | { kind: 'block'; node: ConfigBlock; line: number }
+    | { kind: 'entry'; node: ConfigEntry; parentBlock: ConfigBlock; line: number };
+  const describe = (scope: Scope): string =>
+    scope.kind === 'block'
+      ? `'config ${scope.node.path.join(' ')}' (line ${scope.line}) is missing its 'end'`
+      : `'edit ${scope.node.name}' (line ${scope.line}) is missing its 'next'`;
   const stack: Scope[] = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -61,14 +69,17 @@ export function parse(text: string): Document {
       } else {
         top.node.children.push(block);
       }
-      stack.push({ kind: 'block', node: block });
+      stack.push({ kind: 'block', node: block, line: lineNo });
       continue;
     }
 
     if (first === 'end') {
       const top = stack.pop();
-      if (!top || top.kind !== 'block') {
+      if (!top) {
         throw new ParseError('`end` with no matching `config`', lineNo);
+      }
+      if (top.kind !== 'block') {
+        throw new ParseError(`unexpected 'end': ${describe(top)}`, lineNo);
       }
       continue;
     }
@@ -86,14 +97,17 @@ export function parse(text: string): Document {
       const name = nameTokens.join(' ');
       const entry = newEntry(name);
       top.node.entries.set(name, entry);
-      stack.push({ kind: 'entry', node: entry, parentBlock: top.node });
+      stack.push({ kind: 'entry', node: entry, parentBlock: top.node, line: lineNo });
       continue;
     }
 
     if (first === 'next') {
       const top = stack.pop();
-      if (!top || top.kind !== 'entry') {
+      if (!top) {
         throw new ParseError('`next` with no matching `edit`', lineNo);
+      }
+      if (top.kind !== 'entry') {
+        throw new ParseError(`unexpected 'next': ${describe(top)}`, lineNo);
       }
       continue;
     }
@@ -120,6 +134,11 @@ export function parse(text: string): Document {
     // Quietly ignore other interactive-only commands (get, show, purge, etc).
     // They should not appear in a pristine `show` dump but may show up when users
     // paste snippets.
+  }
+
+  const unclosed = stack[stack.length - 1];
+  if (unclosed) {
+    throw new ParseError(`unexpected end of text: ${describe(unclosed)}`, lines.length);
   }
 
   return doc;

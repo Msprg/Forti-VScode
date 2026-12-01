@@ -132,4 +132,30 @@ describe('FortiGate parser', () => {
     assert.deepStrictEqual(p1.children[0].path, ['log-custom-field-name']);
     assert.strictEqual(p1.children[0].entries.size, 1);
   });
+
+  it('rejects a config block that is never closed', () => {
+    // Without the error the second section would silently become a child of the first.
+    const src = [
+      'config system global',
+      '    set hostname "fgt"',
+      'config system interface',
+      '    edit "port1"',
+      '        set mode dhcp',
+      '    next',
+      'end',
+    ].join('\n');
+    assert.throws(() => parse(src), /'config system global' \(line 1\) is missing its 'end'/);
+  });
+
+  it('rejects an edit that is never closed', () => {
+    const missingNext = ['config firewall policy', '    edit 1', '        set name "a"', 'end'].join('\n');
+    assert.throws(() => parse(missingNext), /'edit 1' \(line 2\) is missing its 'next'/);
+    const truncated = ['config firewall policy', '    edit 1', '        set name "a"'].join('\n');
+    assert.throws(() => parse(truncated), /unexpected end of text/);
+  });
+
+  it('rejects an unterminated quoted value', () => {
+    const src = ['config system global', '    set alias "oops', 'end'].join('\n');
+    assert.throws(() => parse(src), /missing its 'end'/);
+  });
 });

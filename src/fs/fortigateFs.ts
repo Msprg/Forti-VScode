@@ -3,6 +3,7 @@ import {
   Document,
   findBlock,
   newBlock,
+  ParseError,
   parse,
   pathKey,
   serializeBlock,
@@ -92,7 +93,14 @@ export class FortigateFs implements vscode.FileSystemProvider {
     }
 
     const text = Buffer.from(content).toString('utf8');
-    const newDoc: Document = parse(text);
+    let newDoc: Document;
+    try {
+      newDoc = parse(text);
+    } catch (err) {
+      if (!(err instanceof ParseError)) throw err;
+      // Refuse to stage a buffer we cannot read unambiguously.
+      throw vscode.FileSystemError.Unavailable(`Not staged, the buffer is not valid CLI: ${err.message}`);
+    }
 
     if (parsed.kind === 'group') {
       this.stageGroup(parsed.groupPath, newDoc);
@@ -171,11 +179,21 @@ export class FortigateFs implements vscode.FileSystemProvider {
    */
   private stageGroup(groupPath: string[], newDoc: Document): void {
     const prefix = pathKey(groupPath);
+    const inGroup = newDoc.blocks.filter(
+      (block) =>
+        block.path.length >= groupPath.length &&
+        pathKey(block.path.slice(0, groupPath.length)) === prefix,
+    );
+    if (inGroup.length === 0) {
+      // Saving a buffer without a single section of this group would stage the
+      // removal of every section in it. That is never what a placeholder or an
+      // emptied buffer means, so refuse instead.
+      throw vscode.FileSystemError.Unavailable(
+        `Not staged: the buffer contains no \`config ${groupPath.join(' ')} ...\` section.`,
+      );
+    }
     const seen = new Set<string>();
-    for (const block of newDoc.blocks) {
-      if (block.path.length < groupPath.length) continue;
-      const p = pathKey(block.path.slice(0, groupPath.length));
-      if (p !== prefix) continue;
+    for (const block of inGroup) {
       this.staged.set({ kind: 'block', path: block.path.slice(), block });
       seen.add(pathKey(block.path));
     }
