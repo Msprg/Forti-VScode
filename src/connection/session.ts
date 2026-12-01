@@ -26,6 +26,9 @@ export class FortigateSession implements vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<void>();
   /** Fires whenever the underlying SSH connection state may have changed. */
   readonly onDidChangeConnection = this.emitter.event;
+  private readonly documentEmitter = new vscode.EventEmitter<void>();
+  /** Fires whenever the cached configuration has been re-read from the device. */
+  readonly onDidChangeDocument = this.documentEmitter.event;
 
   constructor(
     public readonly profile: ResolvedProfile,
@@ -96,22 +99,24 @@ export class FortigateSession implements vscode.Disposable {
 
   dispose(): void {
     this.emitter.dispose();
+    this.documentEmitter.dispose();
     void this.disconnect();
   }
 
   /** Fetch the full `show` and parse into a Document. */
   async showAll(): Promise<Document> {
-    return this.runWithReconnect(
+    const doc = await this.runWithReconnect(
       async () => {
         // Paging is disabled on connect via `config system console / set output standard`.
         // We avoid `| no-more` here: not all FortiOS versions support that pipe.
         const text = await this.ssh!.runCommand('show');
-        const doc = parse(text);
-        this.cached = doc;
-        return doc;
+        return parse(text);
       },
       { retryOnDropMidCommand: true },
     );
+    this.cached = doc;
+    this.documentEmitter.fire();
+    return doc;
   }
 
   /**
@@ -300,6 +305,9 @@ export class SessionManager implements vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<FortigateSession | undefined>();
 
   readonly onDidChange = this.emitter.event;
+  private readonly documentEmitter = new vscode.EventEmitter<void>();
+  /** Fires whenever the active session's cached configuration was re-read from the device. */
+  readonly onDidChangeDocument = this.documentEmitter.event;
 
   constructor(
     private readonly profiles: ProfileStore,
@@ -350,7 +358,10 @@ export class SessionManager implements vscode.Disposable {
       session.dispose();
       throw err;
     }
-    this.sessionSub = session.onDidChangeConnection(() => this.emitter.fire(session));
+    this.sessionSub = vscode.Disposable.from(
+      session.onDidChangeConnection(() => this.emitter.fire(session)),
+      session.onDidChangeDocument(() => this.documentEmitter.fire()),
+    );
     this.session = session;
     this.emitter.fire(session);
     return session;
@@ -399,5 +410,6 @@ export class SessionManager implements vscode.Disposable {
     this.sessionSub?.dispose();
     void this.disconnect();
     this.emitter.dispose();
+    this.documentEmitter.dispose();
   }
 }

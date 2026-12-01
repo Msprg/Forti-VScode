@@ -41,14 +41,57 @@ const GROUP_FILE_HEADER =
  *
  * All files are virtual; there is no on-disk representation.
  */
-export class FortigateFs implements vscode.FileSystemProvider {
+export class FortigateFs implements vscode.FileSystemProvider, vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
   readonly onDidChangeFile = this.emitter.event;
+  private readonly subscriptions: vscode.Disposable[];
+  /**
+   * Modification time reported for every virtual file. It only moves when the
+   * content behind the files may have changed, so VS Code can tell a buffer
+   * that is still current from one that went stale.
+   */
+  private mtime = Date.now();
+  private refreshScheduled = false;
 
   constructor(
     private readonly sessions: SessionManager,
     private readonly staged: StagedChanges,
-  ) {}
+  ) {
+    // File content is derived from the cached configuration plus the staged
+    // overrides. Whenever either changes (refresh, apply, discard, a save in
+    // another editor, connect/disconnect), open editors must be told, or they
+    // keep showing old text and a later save would stage that stale text.
+    const refresh = () => this.refreshOpenDocuments();
+    this.subscriptions = [
+      staged.onDidChange(refresh),
+      sessions.onDidChange(refresh),
+      sessions.onDidChangeDocument(refresh),
+    ];
+  }
+
+  dispose(): void {
+    for (const s of this.subscriptions) s.dispose();
+    this.emitter.dispose();
+  }
+
+  /**
+   * Announce a change for every open `fortigate://` document. VS Code reloads
+   * the ones without unsaved edits; for a dirty one the newer `mtime` makes the
+   * next save raise its "content is newer" conflict prompt instead of silently
+   * overwriting. Coalesced, since a group save stages many blocks in a row.
+   */
+  private refreshOpenDocuments(): void {
+    this.mtime = Math.max(Date.now(), this.mtime + 1);
+    if (this.refreshScheduled) return;
+    this.refreshScheduled = true;
+    setTimeout(() => {
+      this.refreshScheduled = false;
+      const events = vscode.workspace.textDocuments
+        .filter((d) => d.uri.scheme === FORTIGATE_SCHEME)
+        .map((d) => ({ type: vscode.FileChangeType.Changed, uri: d.uri }));
+      if (events.length > 0) this.emitter.fire(events);
+    }, 0);
+  }
 
   watch(): vscode.Disposable {
     return new vscode.Disposable(() => undefined);
@@ -109,9 +152,10 @@ export class FortigateFs implements vscode.FileSystemProvider {
       throw vscode.FileSystemError.Unavailable(`Not staged, the buffer is not valid CLI: ${err.message}`);
     }
 
+    // Staging fires `staged.onDidChange`, which announces the change for this
+    // and every other open document (see `refreshOpenDocuments`).
     if (parsed.kind === 'group') {
       this.stageGroup(parsed.groupPath, newDoc);
-      this.emitter.fire([{ type: vscode.FileChangeType.Changed, uri }]);
       return;
     }
 
@@ -144,8 +188,6 @@ export class FortigateFs implements vscode.FileSystemProvider {
     } else {
       this.staged.set({ kind: 'block', path: parsed.blockPath.slice(), block: newBlockNode });
     }
-
-    this.emitter.fire([{ type: vscode.FileChangeType.Changed, uri }]);
   }
 
   delete(uri: vscode.Uri): void {
@@ -295,8 +337,7 @@ export class FortigateFs implements vscode.FileSystemProvider {
   }
 
   private fileStat(size: number): vscode.FileStat {
-    const now = Date.now();
-    return { type: vscode.FileType.File, ctime: now, mtime: now, size };
+    return { type: vscode.FileType.File, ctime: 0, mtime: this.mtime, size };
   }
 }
 

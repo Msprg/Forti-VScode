@@ -18,6 +18,7 @@ export class TreeDecorationProvider implements vscode.FileDecorationProvider {
   ) {
     staged.onDidChange(() => this.emitter.fire(undefined));
     sessions.onDidChange(() => this.emitter.fire(undefined));
+    sessions.onDidChangeDocument(() => this.emitter.fire(undefined));
   }
 
   provideFileDecoration(uri: vscode.Uri): vscode.FileDecoration | undefined {

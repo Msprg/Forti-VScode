@@ -35,6 +35,7 @@ export class ConfigTreeProvider implements vscode.TreeDataProvider<FortiNode> {
     private readonly staged: StagedChanges,
   ) {
     sessions.onDidChange(() => this.refresh());
+    sessions.onDidChangeDocument(() => this.refresh());
     staged.onDidChange(() => this.refresh());
   }
 

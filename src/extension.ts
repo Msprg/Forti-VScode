@@ -21,6 +21,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   const fs = new FortigateFs(sessions, staged);
   context.subscriptions.push(
+    fs,
     vscode.workspace.registerFileSystemProvider(FORTIGATE_SCHEME, fs, {
       isCaseSensitive: true,
       isReadonly: false,
