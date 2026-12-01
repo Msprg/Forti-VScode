@@ -91,6 +91,13 @@ export class FortigateFs implements vscode.FileSystemProvider {
     if (!parsed) {
       throw vscode.FileSystemError.FileNotFound(uri);
     }
+    if (!sameProfile(parsed.profileId, session.profile.id)) {
+      // An editor left open from another device must never stage onto this one.
+      throw vscode.FileSystemError.Unavailable(
+        `Not staged: this buffer belongs to FortiGate profile '${parsed.profileId}', ` +
+          `but the active session is '${session.profile.id}'.`,
+      );
+    }
 
     const text = Buffer.from(content).toString('utf8');
     let newDoc: Document;
@@ -147,6 +154,11 @@ export class FortigateFs implements vscode.FileSystemProvider {
     const parsed = parseUri(uri, doc);
     if (!parsed) {
       throw vscode.FileSystemError.FileNotFound(uri);
+    }
+    if (!session || !sameProfile(parsed.profileId, session.profile.id)) {
+      throw vscode.FileSystemError.Unavailable(
+        `FortiGate profile '${parsed.profileId}' is not the active session`,
+      );
     }
     if (parsed.kind === 'entry') {
       this.staged.delete({ kind: 'entry', path: parsed.blockPath, name: parsed.entryName });
@@ -226,6 +238,12 @@ export class FortigateFs implements vscode.FileSystemProvider {
     const composed = this.staged.compose(pristine);
     const parsed = parseUri(uri, pristine) ?? parseUri(uri, composed);
     if (!parsed) return '# Unknown path.\n';
+    if (!sameProfile(parsed.profileId, session.profile.id)) {
+      return (
+        `# This file belongs to FortiGate profile '${parsed.profileId}', ` +
+        `which is not the active session ('${session.profile.id}').\n`
+      );
+    }
 
     const lines: string[] = [];
     if (parsed.kind === 'group') {
@@ -280,4 +298,13 @@ export class FortigateFs implements vscode.FileSystemProvider {
     const now = Date.now();
     return { type: vscode.FileType.File, ctime: now, mtime: now, size };
   }
+}
+
+/**
+ * Compare the profile id carried in a URI authority with a session's profile.
+ * Case-insensitive because VS Code lower-cases URI authorities when it
+ * formats a URI.
+ */
+function sameProfile(uriProfileId: string, sessionProfileId: string): boolean {
+  return uriProfileId.toLowerCase() === sessionProfileId.toLowerCase();
 }

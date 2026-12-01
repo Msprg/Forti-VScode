@@ -238,6 +238,18 @@ async function pickProfile(c: CommandContext): Promise<StoredProfile | undefined
 async function connect(c: CommandContext): Promise<void> {
   const p = await pickProfile(c);
   if (!p) return;
+  // Staged changes belong to the configuration they were made against.
+  // Connecting replaces the session (possibly with another device), so they
+  // must never survive into it.
+  if (c.staged.count() > 0) {
+    const ok = await vscode.window.showWarningMessage(
+      'You have pending FortiGate changes. Connecting replaces the current session and discards them.',
+      { modal: true },
+      'Connect anyway',
+    );
+    if (ok !== 'Connect anyway') return;
+  }
+  c.staged.clear();
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: `Connecting to ${p.name ?? p.id}...` },
     async () => {
