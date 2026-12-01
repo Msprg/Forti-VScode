@@ -252,7 +252,7 @@
               },
               "hostKeyFingerprint": {
                 "type": "string",
-                "description": "Optional pinned SHA256 host key fingerprint for verification."
+                "description": "Pinned SHA256 host key fingerprint (OpenSSH `SHA256:<base64>` form). Filled in automatically when you accept the device's key on first connect; connections are refused if the device later presents a different key."
               }
             }
           }

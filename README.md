@@ -20,7 +20,8 @@ device matches what you edited.
   and structurally compared to your expected state. Mismatches are surfaced verbatim.
 - Multiple named connection profiles stored in `settings.json`; credentials
   (passwords, private keys, passphrases) are kept in VS Code's `SecretStorage`.
-- Password and SSH-key authentication, with optional pinned host key fingerprint.
+- Password and SSH-key authentication. The device's SSH host key is always verified:
+  on first connect you confirm its fingerprint, which is then pinned in the profile.
 
 ## Requirements
 

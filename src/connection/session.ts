@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { Document, parse } from '../parser';
 import { Logger } from '../util/logger';
 import { ProfileStore, ResolvedProfile } from './profileStore';
-import { SshClient } from './sshClient';
+import { HostKeyError, SshClient } from './sshClient';
 
 /**
  * Wraps a single SSH connection to a FortiGate and exposes the few high-level
@@ -66,7 +66,14 @@ export class FortigateSession implements vscode.Disposable {
       }
     });
     this.ssh = ssh;
-    await ssh.connect();
+    try {
+      await ssh.connect();
+    } catch (err) {
+      // `SshClient.connect` has already torn the connection down; just make
+      // sure we do not keep pointing at the dead client.
+      if (this.ssh === ssh) this.ssh = undefined;
+      throw err;
+    }
     await this.disablePaging();
     this.scheduleKeepalive();
     this.emitter.fire();
@@ -125,11 +132,26 @@ export class FortigateSession implements vscode.Disposable {
    * Execute a script as-is. Reconnects first if the session has been dropped,
    * but never retries mid-flight because individual commands may have already
    * been applied on the device.
+   *
+   * If any line fails, the shell may still be inside the `config`/`edit`
+   * context the script opened. Leaving it there would make the next `show`
+   * return only that context, and a later `end` would commit the half-typed
+   * edit. So we abort the open context and then drop the SSH connection
+   * (which discards anything not yet saved); the next operation reconnects
+   * into a clean top-level shell.
    */
   async runScript(lines: string[]): Promise<string> {
-    return this.runWithReconnect(async () => this.ssh!.runScript(lines), {
-      retryOnDropMidCommand: false,
-    });
+    try {
+      return await this.runWithReconnect(async () => this.ssh!.runScript(lines), {
+        retryOnDropMidCommand: false,
+      });
+    } catch (err) {
+      this.logger.warn('FortiGate script failed; aborting the open config context and resetting the session');
+      const ssh = this.ssh;
+      if (ssh?.isConnected && !isConnectionError(err)) await ssh.abortConfig();
+      await this.hardReset();
+      throw err;
+    }
   }
 
   /** Get the last cached Document from showAll(), if any. */
@@ -207,6 +229,8 @@ export class FortigateSession implements vscode.Disposable {
       await this.ssh.runScript(['config system console', 'set output standard', 'end']);
     } catch (err) {
       this.logger.warn('Could not disable console paging', err);
+      // Do not stay inside `config system console` if the script got that far.
+      await this.ssh?.abortConfig();
     }
   }
 
@@ -311,11 +335,53 @@ export class SessionManager implements vscode.Disposable {
       profile.password = pw;
     }
     const session = new FortigateSession(profile, this.logger);
+    try {
+      try {
+        await session.connect();
+      } catch (err) {
+        if (!(err instanceof HostKeyError) || err.reason !== 'unknown') throw err;
+        // First contact with this device: nothing was sent yet. Ask the user to
+        // confirm the fingerprint, pin it, and connect again with it enforced.
+        await this.trustHostKey(profile, err.fingerprint);
+        await session.connect();
+      }
+    } catch (err) {
+      // Do not leak the half-built session (socket, timers, emitter).
+      session.dispose();
+      throw err;
+    }
     this.sessionSub = session.onDidChangeConnection(() => this.emitter.fire(session));
-    await session.connect();
     this.session = session;
     this.emitter.fire(session);
     return session;
+  }
+
+  /**
+   * Trust-on-first-use: show the fingerprint the device presented and, if the
+   * user accepts it, pin it on the profile (both the in-memory copy used for
+   * auto-reconnects and the stored one). Throws if the user declines.
+   */
+  private async trustHostKey(profile: ResolvedProfile, fingerprint: string): Promise<void> {
+    const trust = 'Trust and Connect';
+    const choice = await vscode.window.showWarningMessage(
+      `The identity of FortiGate ${profile.host}:${profile.port ?? 22} has not been verified yet.`,
+      {
+        modal: true,
+        detail:
+          `SSH host key fingerprint:\n${fingerprint}\n\n` +
+          'Check it against the device before continuing. If you trust it, it is saved ' +
+          'in the profile and every later connection is refused unless the device ' +
+          'presents the same key.',
+      },
+      trust,
+    );
+    if (choice !== trust) {
+      throw new Error('FortiGate connect cancelled: host key was not trusted.');
+    }
+    profile.hostKeyFingerprint = fingerprint;
+    // Persist on the stored profile only; `profile` also carries resolved secrets.
+    const stored = this.profiles.get(profile.id);
+    if (stored) await this.profiles.upsert({ ...stored, hostKeyFingerprint: fingerprint });
   }
 
   async disconnect(): Promise<void> {
