@@ -1,7 +1,7 @@
 {
   "extension": ["ts"],
   "spec": "test/unit/**/*.test.ts",
-  "require": "ts-node/register",
+  "require": ["ts-node/register", "test/setup.ts"],
   "timeout": 10000,
   "ui": "bdd"
 }

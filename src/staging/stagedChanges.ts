@@ -53,7 +53,19 @@ export class StagedChanges implements vscode.Disposable {
     return this.map.get(targetKey(target));
   }
 
+  /**
+   * Stage an override. The most recent save wins: a whole-block override
+   * replaces any entry overrides staged earlier for the same block, since the
+   * saved block already shows (and may have changed or removed) those entries.
+   * An entry staged after a block override is kept and refines that block.
+   */
   set(override: StagedOverride): void {
+    if (override.kind === 'block') {
+      const path = pathKey(override.path);
+      for (const [key, existing] of this.map) {
+        if (existing.kind === 'entry' && pathKey(existing.path) === path) this.map.delete(key);
+      }
+    }
     this.map.set(targetKey(override), override);
     this.emitter.fire();
   }
@@ -108,6 +120,7 @@ export class StagedChanges implements vscode.Disposable {
     }
 
     // Then entry-level overrides, which refine whichever block is now current.
+    // `set()` guarantees these were all staged after the block override, if any.
     for (const v of this.map.values()) {
       if (v.kind !== 'entry') continue;
       let block = findBlock(doc, v.path);
