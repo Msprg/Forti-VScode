@@ -12,3 +12,4 @@ tsconfig.json
 esbuild.config.js
 **/*.ts
 **/*.map
+*.log
