@@ -61,7 +61,8 @@ export function parseUri(
   doc: Document | undefined,
 ): FortigateUri | undefined {
   if (uri.scheme !== FORTIGATE_SCHEME) return undefined;
-  const profileId = decodeSeg(uri.authority);
+  // `uri.authority` is already percent-decoded by VS Code.
+  const profileId = uri.authority;
   let pathStr = uri.path.replace(/^\/+/, '');
   let isGroup = false;
   if (pathStr.endsWith(GROUP_FILE_SUFFIX)) {
@@ -123,18 +124,25 @@ export function findBlocksInGroup(doc: Document, groupPath: string[]): ConfigBlo
   return out;
 }
 
+/**
+ * Encode one config-path token or entry name as a single URI path segment.
+ *
+ * `vscode.Uri` keeps its `path` percent-decoded, so ordinary percent-encoding
+ * cannot protect a `/` inside a name: `10.0.0.0%2F24` comes back from
+ * `uri.path` as `10.0.0.0/24` and would be split into two segments. We
+ * therefore first escape `/` (and `%`, the escape character) ourselves, and
+ * only then percent-encode for the URI syntax. After VS Code's own decoding
+ * the segment still reads `10.0.0.0%2F24`, which `decodeSeg` turns back.
+ */
 function encodeSeg(s: string): string {
-  return encodeURIComponent(s);
+  return encodeURIComponent(s.replace(/%/g, '%25').replace(/\//g, '%2F'));
 }
 
 function encodeAuthority(s: string): string {
   return encodeURIComponent(s);
 }
 
+/** Inverse of `encodeSeg`, applied to a segment of the (already decoded) `uri.path`. */
 function decodeSeg(s: string): string {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
+  return s.replace(/%(25|2F)/gi, (_, hex: string) => (hex === '25' ? '%' : '/'));
 }
