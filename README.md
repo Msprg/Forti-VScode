@@ -421,6 +421,11 @@ Key design decisions:
   `set output standard`) so `show` returns the whole config in one buffer.
 - **Prompt detection** is regex-based (`<hostname>[ (vdom)] #` at buffer end),
   overridable via `fortigate.readyPromptRegex` in settings.
+- **Post-login disclaimer**: on a device with `set post-login-banner enable`
+  the extension's own connections (config session, agent diagnostics) answer
+  the `(Press 'a' to accept):` prompt with `a` when they connect, and note it
+  in the log. The interactive terminal does not: there the disclaimer is shown
+  and you press the key yourself, as in any SSH client.
 - **Session keepalive & auto-reconnect**: a trivial `get system status` is sent
   every ~3 minutes so FortiGate's default 5-minute `admintimeout` does not kill
   the CLI shell. If the session is dropped anyway (network blip, manual

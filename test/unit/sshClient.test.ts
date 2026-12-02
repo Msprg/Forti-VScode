@@ -7,6 +7,7 @@ import {
   endsWithPrompt,
   extractCommandOutput,
   HostKeyError,
+  isDisclaimerPrompt,
   isPagerPrompt,
   leadingNonConfigText,
   OutputLimitError,
@@ -124,6 +125,21 @@ describe('pager prompt detection', () => {
   });
 });
 
+describe('disclaimer prompt detection', () => {
+  it('recognises the accept line as the whole last line', () => {
+    assert.strictEqual(isDisclaimerPrompt("Posledné neúspešné prihlásenie:\r\n\r\n\r\n(Press 'a' to accept):"), true);
+    assert.strictEqual(isDisclaimerPrompt("text\r\n(Press 'a' to accept): "), true);
+    assert.strictEqual(isDisclaimerPrompt("text\r\n\x1b[K(Press 'a' to accept):\r"), true);
+  });
+
+  it('rejects look-alikes', () => {
+    assert.strictEqual(isDisclaimerPrompt(''), false);
+    assert.strictEqual(isDisclaimerPrompt("(Press 'a' to accept):\r\n"), false);
+    assert.strictEqual(isDisclaimerPrompt("(Press 'a' to accept):\r\nfw-01 # "), false);
+    assert.strictEqual(isDisclaimerPrompt("    set buffer \"(Press 'a' to accept):"), false);
+  });
+});
+
 // ECDSA rather than ed25519: ssh2 occasionally generates an ed25519 key that
 // its own parser then rejects.
 const HOST_KEY = utils.generateKeyPairSync('ecdsa', { bits: 256 }).private;
@@ -142,6 +158,8 @@ class ScriptedDevice {
   /** Set by a responder that stopped at a pager; gets the next key instead of the line editor. */
   onKey: ((key: string) => void) | undefined;
   respond: Responder = (_command, _ch, prompt) => prompt();
+  /** Post-login disclaimer text: the shell prompt is then held back until `a` is pressed. */
+  disclaimer: string | undefined;
 
   constructor() {
     this.server = new Server({ hostKeys: [HOST_KEY] }, (client) => {
@@ -154,7 +172,16 @@ class ScriptedDevice {
             const ch = acceptShell();
             const prompt = () => ch.write('fw-01 # ');
             let line = '';
-            prompt();
+            if (this.disclaimer !== undefined) {
+              ch.write(`${this.disclaimer}\r\n\r\n(Press 'a' to accept):`);
+              this.onKey = (key) => {
+                if (key !== 'a') return ch.close();
+                ch.write('\r\n\r\n');
+                prompt();
+              };
+            } else {
+              prompt();
+            }
             ch.on('data', (d: Buffer) => {
               for (const c of d.toString('utf8')) {
                 if (this.onKey) {
@@ -222,6 +249,31 @@ describe('SshClient.runRaw', () => {
   afterEach(async () => {
     for (const c of clients.splice(0)) c.destroy();
     await device.close();
+  });
+
+  it('accepts a post-login disclaimer with a single a', async () => {
+    device.disclaimer =
+      'Prístup do tohto systému je povolený výlučne v rozsahu pridelených oprávnení.\r\n\r\n' +
+      'Posledné úspešné prihlásenie:\r\n\r\nPosledné neúspešné prihlásenie:\r\n';
+    device.respond = (_command, ch, prompt) => {
+      ch.write('ok\r\n');
+      prompt();
+    };
+    const client = await connect();
+    assert.strictEqual(device.keys, 'a');
+    // Nothing of the disclaimer, and no stray key, leaks into the first command.
+    assert.deepStrictEqual(await client.runRaw('get system status'), { output: 'ok\n', pagerStopped: false });
+    assert.deepStrictEqual(device.commands, ['get system status']);
+  });
+
+  it('does not answer a disclaimer look-alike once connected', async () => {
+    device.respond = (_command, ch) => {
+      ch.write("(Press 'a' to accept):");
+      device.onKey = () => undefined;
+    };
+    const client = await connect(150);
+    await assert.rejects(client.runRaw('execute something'), SshTimeoutError);
+    assert.strictEqual(device.keys, '');
   });
 
   it('returns the output verbatim, without error-pattern analysis', async () => {

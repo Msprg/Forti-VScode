@@ -100,6 +100,8 @@ interface WaitOptions {
   maxOutputBytes?: number;
   /** Answer a `--More--` pager prompt with a single `q`. */
   quitPager?: boolean;
+  /** Answer a post-login disclaimer (`(Press 'a' to accept):`) with a single `a`. */
+  acceptDisclaimer?: boolean;
 }
 
 /**
@@ -195,7 +197,9 @@ export class SshClient {
       });
 
       // Wait for the initial prompt before returning. If we see a banner first, keep waiting.
-      await this.waitForPrompt('<initial banner>');
+      // A device with `post-login-banner` enabled holds the shell back until the
+      // disclaimer is accepted; nobody is there to press the key on this connection.
+      await this.waitForPrompt('<initial banner>', { acceptDisclaimer: true });
     } catch (err) {
       // Never leave a half-open connection behind (e.g. the handshake worked
       // but the shell or the first prompt never arrived).
@@ -380,7 +384,22 @@ export class SshClient {
     let promptSeenAt = -1;
     let pagerSeenAt = -1;
     let pagerStopped = false;
+    let disclaimerSeenAt = -1;
+    let disclaimerAccepted = false;
     while (true) {
+      if (opts.acceptDisclaimer && !disclaimerAccepted && this.channel) {
+        // Same one-more-poll rule as for the prompt, and one key only: a second
+        // `a` would land in the line editor of the shell that follows.
+        if (!isDisclaimerPrompt(this.buffer)) {
+          disclaimerSeenAt = -1;
+        } else if (disclaimerSeenAt !== this.buffer.length) {
+          disclaimerSeenAt = this.buffer.length;
+        } else {
+          this.logger?.info('Accepting the post-login disclaimer of the device');
+          this.channel.write('a');
+          disclaimerAccepted = true;
+        }
+      }
       // Leaving the pager makes the device erase the `--More--` line with
       // backspaces or escape sequences; those would hide the prompt after it.
       if (pagerStopped) this.buffer = cleanLastLine(this.buffer);
@@ -531,6 +550,19 @@ const TERMINAL_NOISE = new RegExp(`${ESC}\\[[0-9;?]*[A-Za-z]|${BACKSPACE}`, 'g')
 export function isPagerPrompt(buffer: string): boolean {
   const lastLine = buffer.slice(buffer.lastIndexOf('\n') + 1);
   return lastLine.replace(TERMINAL_NOISE, '').replace(/\r/g, '').trim() === '--More--';
+}
+
+/**
+ * True if the last line of `buffer` is the FortiOS post-login disclaimer
+ * prompt, `(Press 'a' to accept):`, and nothing else. With
+ * `set post-login-banner enable` the device prints its disclaimer text after
+ * authentication and gives no shell prompt until it gets that key. The prompt
+ * line is fixed by FortiOS; only the text above it is configurable.
+ */
+export function isDisclaimerPrompt(buffer: string): boolean {
+  const lastLine = buffer.slice(buffer.lastIndexOf('\n') + 1);
+  const text = lastLine.replace(TERMINAL_NOISE, '').replace(/\r/g, '').trim();
+  return /^\(Press 'a' to accept\):?$/i.test(text);
 }
 
 /** `buffer` with escape sequences and backspaces removed from its last line only. */
