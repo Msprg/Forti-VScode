@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { AgentService, registerAgentCommands } from './agent/agentService';
 import { registerCommands } from './commands';
 import { ProfileStore } from './connection/profileStore';
 import { SessionManager } from './connection/session';
@@ -38,7 +39,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const decorations = new TreeDecorationProvider(sessions, staged);
   context.subscriptions.push(vscode.window.registerFileDecorationProvider(decorations));
 
-  const statusBar = new StatusBar(sessions, staged);
+  // Agent (MCP) access. Constructing it opens nothing; the server only listens
+  // once the user has enabled `fortigate.agent.enabled`.
+  const agent = new AgentService(context, { sessions, staged, logger });
+  context.subscriptions.push(agent);
+  registerAgentCommands(context, agent);
+
+  const statusBar = new StatusBar(sessions, staged, agent);
   context.subscriptions.push(statusBar);
 
   registerCommands(context, {
@@ -62,6 +69,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     staged.onDidChange(refreshContexts),
   );
   refreshContexts();
+
+  // Last, and never awaited: a server that cannot start (busy port, ...) must
+  // not break or delay activation of the rest of the extension.
+  void agent.start().catch((err) => logger.error('FortiGate agent server failed to start', err));
 }
 
 export function deactivate(): void {

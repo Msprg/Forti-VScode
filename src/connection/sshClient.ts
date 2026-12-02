@@ -10,7 +10,8 @@ export interface SshAuth {
   passphrase?: string;
 }
 
-export interface SshClientOptions {
+/** What is needed to open and authenticate an SSH connection to a device. */
+export interface SshConnectionOptions {
   host: string;
   port?: number;
   auth: SshAuth;
@@ -21,11 +22,14 @@ export interface SshClientOptions {
    * the caller can ask the user and pin it.
    */
   hostKeyFingerprint?: string;
+  logger?: Logger;
+}
+
+export interface SshClientOptions extends SshConnectionOptions {
   /** Regex used to detect the appliance prompt. Defaults to `<hostname>[ (vdom)] #` as the whole last line. */
   promptRegex?: RegExp;
   /** Command timeout in milliseconds. */
   commandTimeoutMs?: number;
-  logger?: Logger;
 }
 
 const DEFAULT_PROMPT = /^\s*([A-Za-z0-9_.\-]+)(?:\s*\([^)]*\))?\s*[#$]\s*$/;
@@ -74,6 +78,28 @@ export class SshTimeoutError extends Error {
     super(`Timed out after ${ms}ms waiting for FortiGate prompt after: ${safeCommand}`);
     this.command = safeCommand;
   }
+}
+
+/**
+ * A raw command produced more output than the caller was prepared to take.
+ * The command may still be running on the device; see `SshClient.runRaw`.
+ */
+export class OutputLimitError extends Error {}
+
+/** Per-call limits for `SshClient.runRaw`. */
+export interface RawCommandOptions {
+  /** Overrides the client's `commandTimeoutMs` for this one command. */
+  timeoutMs?: number;
+  /** Give up with an `OutputLimitError` once more than this many bytes were received. */
+  maxOutputBytes?: number;
+}
+
+/** How one wait for the prompt may differ from the default. Only `runRaw` sets any of these. */
+interface WaitOptions {
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  /** Answer a `--More--` pager prompt with a single `q`. */
+  quitPager?: boolean;
 }
 
 /**
@@ -134,60 +160,7 @@ export class SshClient {
   async connect(): Promise<void> {
     const client = new Client();
     this.client = client;
-    const { auth, host, port } = this.options;
-
-    const cfg: ConnectConfig = {
-      host,
-      port: port ?? 22,
-      username: auth.username,
-      readyTimeout: 15_000,
-      keepaliveInterval: 15_000,
-      tryKeyboard: false,
-      algorithms: {
-        // Broaden algorithm lists; older FortiGate versions still negotiate legacy ciphers.
-        serverHostKey: [
-          'ssh-ed25519',
-          'ecdsa-sha2-nistp256',
-          'ecdsa-sha2-nistp384',
-          'ecdsa-sha2-nistp521',
-          'rsa-sha2-512',
-          'rsa-sha2-256',
-          'ssh-rsa',
-        ],
-      },
-    };
-    if (auth.password !== undefined) cfg.password = auth.password;
-    if (auth.privateKey !== undefined) {
-      cfg.privateKey = auth.privateKey;
-      if (auth.passphrase) cfg.passphrase = auth.passphrase;
-    }
-
-    // The host key is always verified. Without a pinned fingerprint the
-    // connection is refused and the presented fingerprint is reported through a
-    // HostKeyError, so credentials are never sent to an unverified host.
-    let hostKeyError: HostKeyError | undefined;
-    const pinned = this.options.hostKeyFingerprint
-      ? normaliseFingerprint(this.options.hostKeyFingerprint)
-      : undefined;
-    // ssh2's runtime passes a Buffer here; @types/ssh2 narrows to string which
-    // is not quite right, so we accept both and SHA256 whatever we get.
-    const verify = (key: Buffer | string): boolean => {
-      const keyBuffer = typeof key === 'string' ? Buffer.from(key) : key;
-      const actual = createHash('sha256').update(keyBuffer).digest('base64').replace(/=+$/, '');
-      if (pinned === undefined) {
-        hostKeyError = new HostKeyError('unknown', `SHA256:${actual}`);
-        return false;
-      }
-      if (actual !== pinned) {
-        this.logger?.warn('Host key fingerprint mismatch', { expected: pinned, actual });
-        hostKeyError = new HostKeyError('mismatch', `SHA256:${actual}`, `SHA256:${pinned}`);
-        return false;
-      }
-      return true;
-    };
-    (cfg as { hostVerifier?: (key: unknown) => boolean }).hostVerifier = verify as (
-      key: unknown,
-    ) => boolean;
+    const { cfg, hostKeyError } = buildConnectConfig(this.options);
 
     try {
       await new Promise<void>((resolve, reject) => {
@@ -227,7 +200,7 @@ export class SshClient {
       // Never leave a half-open connection behind (e.g. the handshake worked
       // but the shell or the first prompt never arrived).
       await this.disconnect();
-      throw hostKeyError ?? err;
+      throw hostKeyError() ?? err;
     }
     this.buffer = '';
     this.connected = true;
@@ -274,6 +247,43 @@ export class SshClient {
   }
 
   /**
+   * Send one `command` and return whatever the device printed, verbatim (echo
+   * and trailing prompt stripped). Meant for diagnostics on a connection of
+   * their own, not for the config session.
+   *
+   * Unlike `runCommand`/`runScript` there is NO error-pattern analysis:
+   * diagnostic output legitimately contains phrases such as "Permission denied"
+   * and the caller hands the device's text on as it is.
+   *
+   * Paging is not disabled on such a connection (that would take a config
+   * change), so a `--More--` pager prompt is answered with a single `q`: the
+   * output is then cut short at the first page and `pagerStopped` is set.
+   *
+   * After an `SshTimeoutError` or `OutputLimitError` the shell is in an unknown
+   * state: the command may still be running and its late output would be taken
+   * for the result of the next command. This method does not try to recover;
+   * the caller must `destroy()` (or `disconnect()`) the client and open a new one.
+   */
+  runRaw(
+    command: string,
+    opts: RawCommandOptions = {},
+  ): Promise<{ output: string; pagerStopped: boolean }> {
+    return this.enqueue(async () => {
+      this.assertChannel();
+      this.buffer = '';
+      this.channel!.write(encodeForCli(command) + '\n');
+      const { pagerStopped } = await this.waitForPrompt(command, {
+        timeoutMs: opts.timeoutMs,
+        maxOutputBytes: opts.maxOutputBytes,
+        quitPager: true,
+      });
+      const output = extractCommandOutput(this.buffer, command);
+      this.buffer = '';
+      return { output, pagerStopped };
+    });
+  }
+
+  /**
    * Best-effort: leave the current `config`/`edit` shell without saving it.
    * Never throws; at top level it only produces a harmless CLI error.
    */
@@ -302,6 +312,24 @@ export class SshClient {
     }
     this.channel = undefined;
     this.client = undefined;
+  }
+
+  /**
+   * Tear the connection down immediately, without the orderly channel/session
+   * close `disconnect()` asks for. For a shell stuck in a hung or still-running
+   * command, where the device may not answer a polite close for a long time.
+   * Like `disconnect()`, this does not fire the `onClose` handlers.
+   */
+  destroy(): void {
+    const client = this.client;
+    this.connected = false;
+    this.channel = undefined;
+    this.client = undefined;
+    try {
+      client?.destroy();
+    } catch {
+      /* ignore */
+    }
   }
 
   private handleClose(): void {
@@ -343,15 +371,47 @@ export class SshClient {
    * keep a chunk boundary inside a large `show` (for example right after a
    * value ending in `#` or `$`) from being mistaken for the end of the output.
    */
-  private async waitForPrompt(description: string): Promise<void> {
-    const deadline = Date.now() + this.commandTimeoutMs;
+  private async waitForPrompt(
+    description: string,
+    opts: WaitOptions = {},
+  ): Promise<{ pagerStopped: boolean }> {
+    const timeoutMs = opts.timeoutMs ?? this.commandTimeoutMs;
+    const deadline = Date.now() + timeoutMs;
     let promptSeenAt = -1;
+    let pagerSeenAt = -1;
+    let pagerStopped = false;
     while (true) {
+      // Leaving the pager makes the device erase the `--More--` line with
+      // backspaces or escape sequences; those would hide the prompt after it.
+      if (pagerStopped) this.buffer = cleanLastLine(this.buffer);
       if (endsWithPrompt(this.buffer, this.promptRegex)) {
-        if (promptSeenAt === this.buffer.length) return;
+        if (promptSeenAt === this.buffer.length) return { pagerStopped };
         promptSeenAt = this.buffer.length;
       } else {
         promptSeenAt = -1;
+      }
+      if (opts.quitPager && !pagerStopped && this.channel) {
+        // Same one-more-poll rule as for the prompt: a chunk boundary right
+        // after an output line reading `--More--` must not make us type a `q`.
+        if (!isPagerPrompt(this.buffer)) {
+          pagerSeenAt = -1;
+        } else if (pagerSeenAt !== this.buffer.length) {
+          pagerSeenAt = this.buffer.length;
+        } else {
+          // Drop the pager line itself: it is not part of the command output.
+          this.buffer = this.buffer.slice(0, this.buffer.lastIndexOf('\n') + 1);
+          this.channel.write('q');
+          pagerStopped = true;
+        }
+      }
+      if (opts.maxOutputBytes !== undefined) {
+        const received = bufferedBytes(this.buffer, opts.maxOutputBytes);
+        if (received > opts.maxOutputBytes) {
+          throw new OutputLimitError(
+            `Output exceeded the limit of ${opts.maxOutputBytes} bytes ` +
+              `(${received} bytes received so far); the command was abandoned.`,
+          );
+        }
       }
       if (!this.channel) {
         throw new Error(
@@ -359,7 +419,7 @@ export class SshClient {
         );
       }
       if (Date.now() > deadline) {
-        throw new SshTimeoutError(description, this.commandTimeoutMs);
+        throw new SshTimeoutError(description, timeoutMs);
       }
       await sleep(POLL_MS);
     }
@@ -371,6 +431,74 @@ export class SshClient {
     this.pending = run.catch(() => undefined);
     return run;
   }
+}
+
+/**
+ * Build the ssh2 connect configuration shared by every connection the
+ * extension opens (the scripted config session and interactive terminals).
+ *
+ * The host key is always verified. Without a pinned fingerprint the connection
+ * is refused, so credentials are never sent to an unverified host. When the
+ * verifier refuses a key, `hostKeyError()` returns the reason; callers should
+ * throw it in preference to the generic handshake error ssh2 reports.
+ */
+export function buildConnectConfig(options: SshConnectionOptions): {
+  cfg: ConnectConfig;
+  hostKeyError: () => HostKeyError | undefined;
+} {
+  const { auth, host, port } = options;
+
+  const cfg: ConnectConfig = {
+    host,
+    port: port ?? 22,
+    username: auth.username,
+    readyTimeout: 15_000,
+    keepaliveInterval: 15_000,
+    tryKeyboard: false,
+    algorithms: {
+      // Broaden algorithm lists; older FortiGate versions still negotiate legacy ciphers.
+      serverHostKey: [
+        'ssh-ed25519',
+        'ecdsa-sha2-nistp256',
+        'ecdsa-sha2-nistp384',
+        'ecdsa-sha2-nistp521',
+        'rsa-sha2-512',
+        'rsa-sha2-256',
+        'ssh-rsa',
+      ],
+    },
+  };
+  if (auth.password !== undefined) cfg.password = auth.password;
+  if (auth.privateKey !== undefined) {
+    cfg.privateKey = auth.privateKey;
+    if (auth.passphrase) cfg.passphrase = auth.passphrase;
+  }
+
+  let hostKeyError: HostKeyError | undefined;
+  const pinned = options.hostKeyFingerprint
+    ? normaliseFingerprint(options.hostKeyFingerprint)
+    : undefined;
+  // ssh2's runtime passes a Buffer here; @types/ssh2 narrows to string which
+  // is not quite right, so we accept both and SHA256 whatever we get.
+  const verify = (key: Buffer | string): boolean => {
+    const keyBuffer = typeof key === 'string' ? Buffer.from(key) : key;
+    const actual = createHash('sha256').update(keyBuffer).digest('base64').replace(/=+$/, '');
+    if (pinned === undefined) {
+      hostKeyError = new HostKeyError('unknown', `SHA256:${actual}`);
+      return false;
+    }
+    if (actual !== pinned) {
+      options.logger?.warn('Host key fingerprint mismatch', { expected: pinned, actual });
+      hostKeyError = new HostKeyError('mismatch', `SHA256:${actual}`, `SHA256:${pinned}`);
+      return false;
+    }
+    return true;
+  };
+  (cfg as { hostVerifier?: (key: unknown) => boolean }).hostVerifier = verify as (
+    key: unknown,
+  ) => boolean;
+
+  return { cfg, hostKeyError: () => hostKeyError };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -388,6 +516,37 @@ export function endsWithPrompt(buffer: string, promptRegex: RegExp): boolean {
   if (lastLine.trim() === '') return false;
   const m = promptRegex.exec(lastLine);
   return m !== null && lastLine.slice(0, m.index).trim() === '';
+}
+
+/** Escape sequences (CSI) and backspaces: what a terminal acts on rather than shows. */
+const ESC = String.fromCharCode(0x1b);
+const BACKSPACE = String.fromCharCode(0x08);
+const TERMINAL_NOISE = new RegExp(`${ESC}\\[[0-9;?]*[A-Za-z]|${BACKSPACE}`, 'g');
+
+/**
+ * True if the last line of `buffer` is the FortiOS pager prompt (`--More--`)
+ * and nothing else, give or take blanks, escape sequences and backspaces. The
+ * pager waits for a key there, so no prompt will follow until it gets one.
+ */
+export function isPagerPrompt(buffer: string): boolean {
+  const lastLine = buffer.slice(buffer.lastIndexOf('\n') + 1);
+  return lastLine.replace(TERMINAL_NOISE, '').replace(/\r/g, '').trim() === '--More--';
+}
+
+/** `buffer` with escape sequences and backspaces removed from its last line only. */
+function cleanLastLine(buffer: string): string {
+  const start = buffer.lastIndexOf('\n') + 1;
+  const lastLine = buffer.slice(start);
+  const cleaned = lastLine.replace(TERMINAL_NOISE, '');
+  return cleaned === lastLine ? buffer : buffer.slice(0, start) + cleaned;
+}
+
+/**
+ * UTF-8 size of `buffer`, computed only when it could exceed `limit`: a string
+ * of n UTF-16 units encodes to at most 3n bytes, and this runs on every poll.
+ */
+function bufferedBytes(buffer: string, limit: number): number {
+  return buffer.length * 3 <= limit ? buffer.length : Buffer.byteLength(buffer, 'utf8');
 }
 
 /**
@@ -446,6 +605,7 @@ function findError(output: string): string | undefined {
   return undefined;
 }
 
-function normaliseFingerprint(fp: string): string {
+/** Bare base64 form of a SHA256 fingerprint, for comparing two spellings of it. */
+export function normaliseFingerprint(fp: string): string {
   return fp.trim().replace(/^SHA256:/i, '').replace(/=+$/, '');
 }

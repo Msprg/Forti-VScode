@@ -7,6 +7,8 @@ import { pathKey } from '../parser';
 /**
  * Adds a subtle badge + color to tree items whose underlying block or entry has
  * staged (unapplied) changes. VS Code plumbs the tree item's `resourceUri` here.
+ * Changes an AI agent staged (or had a hand in) get their own badge, so their
+ * provenance is visible before the administrator opens the preview.
  */
 export class TreeDecorationProvider implements vscode.FileDecorationProvider {
   private readonly emitter = new vscode.EventEmitter<vscode.Uri | vscode.Uri[] | undefined>();
@@ -30,21 +32,31 @@ export class TreeDecorationProvider implements vscode.FileDecorationProvider {
 
     if (parsed.kind === 'entry') {
       if (this.staged.isEntryModified(parsed.blockPath, parsed.entryName)) {
-        return pendingDecoration();
+        const origin = this.staged.originOf({
+          kind: 'entry',
+          path: parsed.blockPath,
+          name: parsed.entryName,
+        });
+        return origin === 'agent' || origin === 'mixed' ? agentDecoration() : pendingDecoration();
       }
       return undefined;
     }
     if (parsed.kind === 'block') {
       if (this.staged.isPathModified(parsed.blockPath)) {
-        return pendingDecoration();
+        const key = pathKey(parsed.blockPath);
+        const byAgent = this.staged.agentInvolved().some((o) => pathKey(o.path) === key);
+        return byAgent ? agentDecoration() : pendingDecoration();
       }
       return undefined;
     }
     // Group: highlight if any block under the prefix is modified.
+    let modified = false;
     for (const o of this.staged.list()) {
-      if (hasPathPrefix(o.path, parsed.groupPath)) return pendingDecoration();
+      if (!hasPathPrefix(o.path, parsed.groupPath)) continue;
+      if (o.origin === 'agent' || o.origin === 'mixed') return agentDecoration();
+      modified = true;
     }
-    return undefined;
+    return modified ? pendingDecoration() : undefined;
   }
 }
 
@@ -57,6 +69,15 @@ function pendingDecoration(): vscode.FileDecoration {
   return {
     badge: 'M',
     tooltip: 'Has pending FortiGate changes',
+    color: new vscode.ThemeColor('gitDecoration.modifiedResourceForeground'),
+    propagate: true,
+  };
+}
+
+function agentDecoration(): vscode.FileDecoration {
+  return {
+    badge: 'A',
+    tooltip: 'Staged by an AI agent — review before applying',
     color: new vscode.ThemeColor('gitDecoration.modifiedResourceForeground'),
     propagate: true,
   };

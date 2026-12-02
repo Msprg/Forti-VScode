@@ -5,6 +5,12 @@ export const PREVIEW_SCHEME = 'fortigate-preview';
 /**
  * Virtual document provider for `fortigate-preview://` URIs used to show the
  * pending-changes CLI script in a read-only editor.
+ *
+ * Every preview is an immutable snapshot under a URI of its own; the text is
+ * assembled by `buildPendingPreview` (reviewGate.ts), which also writes the
+ * header (command count, agent provenance, over-long lines). Whether a
+ * snapshot still matches what Apply would send is tracked by the digest the
+ * Apply flow records, not by this provider.
  */
 export class PreviewProvider implements vscode.TextDocumentContentProvider {
   private readonly emitter = new vscode.EventEmitter<vscode.Uri>();

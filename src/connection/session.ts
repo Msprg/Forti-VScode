@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { Document, parse } from '../parser';
 import { Logger } from '../util/logger';
 import { ProfileStore, ResolvedProfile } from './profileStore';
-import { HostKeyError, SshClient } from './sshClient';
+import { HostKeyError, normaliseFingerprint, SshClient } from './sshClient';
 
 /**
  * Wraps a single SSH connection to a FortiGate and exposes the few high-level
@@ -296,6 +296,9 @@ function isConnectionError(err: unknown): boolean {
   );
 }
 
+/** The user backed out of a prompt (password, host key) that connecting needed. */
+export class ConnectCancelledError extends Error {}
+
 /**
  * Single active session at a time. Future work: map-of-sessions for multi-connect.
  */
@@ -326,22 +329,7 @@ export class SessionManager implements vscode.Disposable {
     if (this.session) {
       await this.disconnect();
     }
-    const profile = await this.profiles.resolve(profileId);
-    if ((profile.authMethod ?? 'password') === 'password' && profile.password === undefined) {
-      const pw = await vscode.window.showInputBox({
-        prompt: `Password for ${profile.username}@${profile.host}`,
-        password: true,
-        ignoreFocusOut: true,
-        placeHolder: 'No password is saved for this profile — enter it for this session',
-      });
-      if (pw === undefined) {
-        throw new Error('FortiGate connect cancelled: no password provided.');
-      }
-      // Kept in memory on the session only. Auto-reconnect reuses the same
-      // value; a fresh `SessionManager.connect()` (e.g. after disconnect) will
-      // re-resolve from SecretStorage and re-prompt again.
-      profile.password = pw;
-    }
+    const profile = await this.resolveProfile(profileId);
     const session = new FortigateSession(profile, this.logger);
     try {
       try {
@@ -368,11 +356,47 @@ export class SessionManager implements vscode.Disposable {
   }
 
   /**
+   * Load a profile with its secrets, asking for the password if none is saved.
+   * The entered password only lives on the returned object.
+   */
+  async resolveProfile(profileId: string): Promise<ResolvedProfile> {
+    const profile = await this.profiles.resolve(profileId);
+    if ((profile.authMethod ?? 'password') === 'password' && profile.password === undefined) {
+      const pw = await vscode.window.showInputBox({
+        prompt: `Password for ${profile.username}@${profile.host}`,
+        password: true,
+        ignoreFocusOut: true,
+        placeHolder: 'No password is saved for this profile — enter it for this session',
+      });
+      if (pw === undefined) {
+        throw new ConnectCancelledError('FortiGate connect cancelled: no password provided.');
+      }
+      // Kept in memory only, on the session or terminal that uses this
+      // profile. Their reconnects reuse the same value; a fresh
+      // `SessionManager.connect()` (e.g. after disconnect) will re-resolve
+      // from SecretStorage and prompt again.
+      profile.password = pw;
+    }
+    return profile;
+  }
+
+  /**
    * Trust-on-first-use: show the fingerprint the device presented and, if the
    * user accepts it, pin it on the profile (both the in-memory copy used for
-   * auto-reconnects and the stored one). Throws if the user declines.
+   * auto-reconnects and the stored one). Also used by interactive terminals. Throws if the user declines.
    */
-  private async trustHostKey(profile: ResolvedProfile, fingerprint: string): Promise<void> {
+  async trustHostKey(profile: ResolvedProfile, fingerprint: string): Promise<void> {
+    // `profile` may be an older snapshot (a terminal that has been open for a
+    // while). If a key was pinned in the meantime, that pin decides: never
+    // present a changed key as a first contact, and never overwrite the pin.
+    const pinned = this.profiles.get(profile.id)?.hostKeyFingerprint;
+    if (pinned) {
+      if (normaliseFingerprint(pinned) !== normaliseFingerprint(fingerprint)) {
+        throw new HostKeyError('mismatch', fingerprint, pinned);
+      }
+      profile.hostKeyFingerprint = pinned;
+      return;
+    }
     const trust = 'Trust and Connect';
     const choice = await vscode.window.showWarningMessage(
       `The identity of FortiGate ${profile.host}:${profile.port ?? 22} has not been verified yet.`,
@@ -387,7 +411,7 @@ export class SessionManager implements vscode.Disposable {
       trust,
     );
     if (choice !== trust) {
-      throw new Error('FortiGate connect cancelled: host key was not trusted.');
+      throw new ConnectCancelledError('FortiGate connect cancelled: host key was not trusted.');
     }
     profile.hostKeyFingerprint = fingerprint;
     // Persist on the stored profile only; `profile` also carries resolved secrets.

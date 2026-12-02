@@ -14,11 +14,14 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
+    "onStartupFinished",
     "onView:fortigateConfig",
     "onCommand:fortigate.connect",
     "onCommand:fortigate.addProfile",
     "onCommand:fortigate.applyChanges",
     "onCommand:fortigate.showPendingChanges",
+    "onCommand:fortigate.openTerminal",
+    "onTerminalProfile:fortigate.terminalProfile",
     "onFileSystem:fortigate"
   ],
   "contributes": {
@@ -44,7 +47,7 @@
     "viewsWelcome": [
       {
         "view": "fortigateConfig",
-        "contents": "No FortiGate profile connected.\n[Add Profile](command:fortigate.addProfile)\n[Connect](command:fortigate.connect)"
+        "contents": "No FortiGate profile connected.\n[Add Profile](command:fortigate.addProfile)\n[Connect](command:fortigate.connect)\n[Open CLI Terminal](command:fortigate.openTerminal)"
       }
     ],
     "commands": [
@@ -103,8 +106,48 @@
         "command": "fortigate.discardStaged",
         "title": "FortiGate: Discard Staged Changes",
         "icon": "$(discard)"
+      },
+      {
+        "command": "fortigate.openTerminal",
+        "title": "FortiGate: Open CLI Terminal",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "fortigate.agent.setup",
+        "title": "FortiGate: Set Up Agent Access"
+      },
+      {
+        "command": "fortigate.agent.disable",
+        "title": "FortiGate: Disable Agent Access"
+      },
+      {
+        "command": "fortigate.agent.rotateToken",
+        "title": "FortiGate: Rotate Agent Access Token"
+      },
+      {
+        "command": "fortigate.agent.showLog",
+        "title": "FortiGate: Show Agent Activity Log"
+      },
+      {
+        "command": "fortigate.agent.discardStaged",
+        "title": "FortiGate: Discard Agent-Staged Changes"
       }
     ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "fortigate.agentMcp",
+        "label": "FortiGate Live Config"
+      }
+    ],
+    "terminal": {
+      "profiles": [
+        {
+          "id": "fortigate.terminalProfile",
+          "title": "FortiGate CLI",
+          "icon": "terminal"
+        }
+      ]
+    },
     "menus": {
       "view/title": [
         {
@@ -136,6 +179,11 @@
           "command": "fortigate.discardStaged",
           "when": "view == fortigateConfig && fortigate.hasPending",
           "group": "navigation@5"
+        },
+        {
+          "command": "fortigate.openTerminal",
+          "when": "view == fortigateConfig",
+          "group": "navigation@6"
         }
       ],
       "view/item/context": [
@@ -201,6 +249,11 @@
         "path": "./src/language/fortigate.tmLanguage.json"
       }
     ],
+    "configurationDefaults": {
+      "[fortigate-cli]": {
+        "editor.wordWrap": "on"
+      }
+    },
     "configuration": {
       "title": "FortiGate",
       "properties": {
@@ -266,6 +319,67 @@
           "type": "number",
           "default": 30000,
           "description": "Per-command timeout in milliseconds."
+        },
+        "fortigate.agent.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Let AI agents (MCP clients such as Claude Code) use this extension through a local server on 127.0.0.1. Agents can read the configuration (secrets redacted on a best-effort basis), run read-only diagnostic commands and stage changes; they can never apply them. Use \"FortiGate: Set Up Agent Access\" to turn this on and register an agent. Do not use it on a host you share with other users: see \"Security model\" in the README."
+        },
+        "fortigate.agent.port": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "scope": "application",
+          "description": "TCP port on 127.0.0.1 for the agent (MCP) server. 0 picks a free port on first start and keeps using it, so the agent's configuration stays valid across restarts. All VS Code windows share this port and one access token: the window that binds the port first serves the agents, the others show a warning."
+        },
+        "fortigate.agent.allowStaging": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Allow agents to stage proposed configuration changes for your review. Staged changes are only ever applied by you, through \"FortiGate: Apply Changes\". Not stageable by an agent: deleting and re-creating the same entry in one patch, entry ids with leading zeros and \"edit 0\", invisible or bidirectional control characters, and set lines longer than 1000 characters."
+        },
+        "fortigate.agent.commands": {
+          "type": "string",
+          "enum": [
+            "off",
+            "allowlist",
+            "ask",
+            "askAlways"
+          ],
+          "enumDescriptions": [
+            "Agents cannot run any command on the device.",
+            "Agents may run the built-in allowlist of read-only diagnostic commands (plus fortigate.agent.extraAllowedCommands). Everything else is refused.",
+            "As allowlist; other get/show/diagnose lines (including ping or traceroute to a hostname) are shown to you and run once if you approve that exact line. The extension cannot tell whether such a command changes the device: read it before you approve. Configuration commands and the built-in deny list are still refused.",
+            "Every command needs your approval, including the allowlisted ones. The extension cannot tell whether a command outside the allowlist changes the device. Configuration commands and the built-in deny list are still refused."
+          ],
+          "default": "allowlist",
+          "scope": "application",
+          "description": "Which diagnostic commands agents may run on the device. Commands run with the credentials of your session; the limits are enforced by this extension, not by the FortiGate. The allowlist covers \"show\", \"get\" for known read-only families, a fixed set of \"diagnose\" commands, and ping/traceroute to IP literals. A trailing \"| grep\" is not sent to the device: the extension applies it to the redacted output as a literal substring filter."
+        },
+        "fortigate.agent.extraAllowedCommands": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "application",
+          "description": "Extra command prefixes agents may run without asking, each at least two words (e.g. \"diagnose wireless-controller wlac\"). A prefix allows every command that starts with it, whatever subcommands and arguments follow, including ones that change the device, so be specific, especially for execute commands. The built-in deny rules (configuration, clear/reset/delete/reboot and similar, also when abbreviated) still apply."
+        },
+        "fortigate.agent.redactSecrets": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Replace passwords, pre-shared keys, private keys and encrypted (ENC) values with <redacted> in everything handed to an agent. Best effort: detection goes by setting name, ENC values and PEM blocks, plus a few path-aware rules (for example SNMP community names); a secret stored under an unrelated name, or inside a comment, is not recognised."
+        },
+        "fortigate.agent.maxOutputChars": {
+          "type": "integer",
+          "default": 40000,
+          "minimum": 2000,
+          "maximum": 200000,
+          "scope": "application",
+          "description": "Upper bound on the characters of device text returned to an agent by one tool call. Longer results are paged or cut."
         }
       }
     }
