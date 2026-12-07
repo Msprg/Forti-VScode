@@ -32,7 +32,7 @@ export interface SshClientOptions extends SshConnectionOptions {
   commandTimeoutMs?: number;
 }
 
-const DEFAULT_PROMPT = /^\s*([A-Za-z0-9_.\-]+)(?:\s*\([^)]*\))?\s*[#$]\s*$/;
+const DEFAULT_PROMPT = /^\s*([A-Za-z0-9_.-]+)(?:\s*\([^)]*\))?\s*[#$]\s*$/;
 
 /** How often the output buffer is polled for the prompt. */
 const POLL_MS = 10;

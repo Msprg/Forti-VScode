@@ -390,7 +390,7 @@
     "watch": "node esbuild.config.js --watch",
     "compile-tests": "tsc -p ./",
     "test": "node ./out/test/runTests.js",
-    "unit": "mocha --require ts-node/register \"test/unit/**/*.test.ts\"",
+    "unit": "node test/run-unit.js",
     "lint": "eslint src --ext ts"
   },
   "devDependencies": {

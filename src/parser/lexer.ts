@@ -71,6 +71,6 @@ function readQuoted(input: string, start: number): { value: string; end: number 
  */
 export function quoteIfNeeded(value: string): string {
   if (value === '') return '""';
-  if (/^[A-Za-z0-9_.:/\-]+$/.test(value)) return value;
+  if (/^[A-Za-z0-9_.:/-]+$/.test(value)) return value;
   return '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 }

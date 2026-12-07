@@ -10,6 +10,7 @@
  */
 import { execFile } from 'child_process';
 import { randomBytes } from 'crypto';
+import * as fs from 'fs';
 import * as vscode from 'vscode';
 import { FortigateSession, SessionManager } from '../connection/session';
 import { SshClient } from '../connection/sshClient';
@@ -715,9 +716,7 @@ export class AgentService implements vscode.Disposable {
         enable,
       );
       if (choice !== enable) return;
-      await vscode.workspace
-        .getConfiguration(SETTINGS_SECTION)
-        .update('enabled', true, vscode.ConfigurationTarget.Global);
+      if (!(await this.writeEnabled(true))) return;
     }
     // Also retries a start that failed earlier (for example a port that was busy).
     await this.sync();
@@ -775,8 +774,15 @@ export class AgentService implements vscode.Disposable {
       case 'local':
       case 'user': {
         const scope = picked.action;
-        const cwd = folder?.uri.fsPath;
-        const failure = await registerWithClaudeCode(scope, endpoint, cwd);
+        // Local scope is filed per directory spelling; cover every spelling a
+        // session in this folder may see (see `projectDirectories`).
+        const cwds: Array<string | undefined> =
+          folder && scope === 'local' ? projectDirectories(folder.uri.fsPath) : [folder?.uri.fsPath];
+        let failure: string | undefined;
+        for (const cwd of cwds) {
+          failure = await registerWithClaudeCode(scope, endpoint, cwd);
+          if (failure !== undefined) break;
+        }
         if (failure === undefined) {
           this.audit(`registered with Claude Code (${scope} scope)`);
           void vscode.window.showInformationMessage(
@@ -831,11 +837,36 @@ export class AgentService implements vscode.Disposable {
     }
   }
 
+  /**
+   * Write the on/off switch to the user settings. VS Code refuses the write
+   * ("not a registered configuration") in a window that was already open when
+   * the extension was updated to a version that introduced the setting: the
+   * new code runs after "Restart Extensions", but the window only learns about
+   * newly contributed settings when it is reloaded. Say so instead of showing
+   * the raw error. Returns false if nothing was written.
+   */
+  private async writeEnabled(value: boolean): Promise<boolean> {
+    try {
+      await vscode.workspace
+        .getConfiguration(SETTINGS_SECTION)
+        .update('enabled', value, vscode.ConfigurationTarget.Global);
+      return true;
+    } catch (err) {
+      if (!/not a registered configuration/i.test(errorMessage(err))) throw err;
+      const reload = 'Reload Window';
+      const choice = await vscode.window.showErrorMessage(
+        'FortiGate agent access: this window was open while the extension was updated and does not ' +
+          'know its new settings yet. Reload the window, then run the command again.',
+        reload,
+      );
+      if (choice === reload) await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      return false;
+    }
+  }
+
   /** "FortiGate: Disable Agent Access". The token is kept so re-enabling needs no new setup. */
   async disable(): Promise<void> {
-    await vscode.workspace
-      .getConfiguration(SETTINGS_SECTION)
-      .update('enabled', false, vscode.ConfigurationTarget.Global);
+    if (!(await this.writeEnabled(false))) return;
     await this.sync();
     void vscode.window.showInformationMessage('FortiGate agent access is off.');
   }
@@ -996,4 +1027,23 @@ export function registerAgentCommands(context: vscode.ExtensionContext, service:
   register('fortigate.agent.rotateToken', () => service.rotateToken());
   register('fortigate.agent.showLog', () => service.showLog());
   register('fortigate.agent.discardStaged', () => service.discardAgentStaged());
+}
+
+/**
+ * The spellings of a workspace folder that Claude Code may know it by. Claude
+ * Code files a local-scope MCP server under the directory it was registered
+ * from and compares that directory literally. On Windows the same folder has
+ * two spellings in practice: VS Code (and so a Claude Code session in the VS
+ * Code panel) reports a lower-case drive letter (`c:\...`), while a session
+ * started from a terminal sees the operating system's `C:\...`. Registering
+ * under only one of them leaves the other kind of session without the server.
+ */
+function projectDirectories(fsPath: string): string[] {
+  let canonical = fsPath;
+  try {
+    canonical = fs.realpathSync.native(fsPath);
+  } catch {
+    canonical = fsPath.replace(/^[a-z]:/, (drive) => drive.toUpperCase());
+  }
+  return canonical === fsPath ? [fsPath] : [fsPath, canonical];
 }
